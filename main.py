@@ -11,10 +11,17 @@ snapshots (leave-one-snapshot-out DCG 0.65 mean, 8/9 breakout weeks >=
     level, spike penalty, favorites share, session length, age), and
   * a ridge model predicting log(actual 30-day visits / visits needed).
 Games are ranked by the sum of their two rank positions (equal weight).
+The ridge model reads the growth slope shrunk by nz/(nz+1) (a slope
+fitted on a few launch days is mostly ramp noise) and ignores log-need.
 The week kind is read off the big games' median 7-day drift, which
 separates the four week kinds cleanly in the practice data; it sets
 how many picks to list (0 for a no-breakout week, 3 quiet, 4 normal,
-10 viral). Pure stdlib, deterministic, no network, no randomness.
+10 viral). In quiet weeks the logistic log-need weight flips sign
+(close-to-threshold games are the ones that still cross when the
+market drifts down), and in quiet/normal weeks the list stops early
+at a confidence cliff: a jump of 8+ in the combined rank sum between
+consecutive picks. Pure stdlib, deterministic, no network, no
+randomness.
 """
 import json
 import math
@@ -33,12 +40,27 @@ LOGW = [0.331988, 0.20404, 0.296891, 0.912728, 0.240257, -0.337117,
         0.336504, 0.240079, -0.208631, -0.23924, -0.770407, 0.751501,
         -0.067404, 0.177285, 0.19674]
 LOGB = -4.681171
-# Last coefficient is the intercept.
-RIDGEW = [-0.389007, 0.147222, -0.026621, 0.559553, 0.095113, -0.126367,
+# Last coefficient is the intercept. The log-need coefficient (index 2)
+# is 0: refitting checks on the 12 practice snapshots showed the ridge
+# model does better ignoring it (the logistic model keeps its own).
+RIDGEW = [-0.389007, 0.147222, 0.0, 0.559553, 0.095113, -0.126367,
           0.054255, 0.061628, -0.46823, -0.294082, -0.620756, 0.926244,
           -0.005449, 0.448153, 0.409972, -3.438779]
 
 KMAP = {"none": 0, "quiet": 3, "normal": 4, "viral": 10}
+# Quiet weeks: with the whole market drifting down, the games that
+# still cross 100k are the ones already closest to it, so the logistic
+# log-need weight flips sign (fitted value +0.297 -> -0.6; the result
+# is flat for any value in [-0.45, -0.8] on the practice snapshots).
+# In normal/viral weeks low-visit rockets dominate and the original
+# weight stands. Measured: quiet weeks only, +0.23 DCG on p01, p03
+# unchanged or better, other week kinds untouched by construction.
+LOGW_QUIET = LOGW[:2] + [-0.6] + LOGW[3:]
+# Confidence-gap cutoff (quiet/normal weeks): if the combined rank
+# sum jumps by GAP_CUT or more between consecutive picks inside the
+# list, the models have run out of plausible candidates and the extra
+# picks only dilute the DCG divisor, so the list stops there.
+GAP_CUT = 8
 
 
 def features(g):
@@ -82,11 +104,21 @@ def features(g):
     ]
 
 
-def scores(feat):
+def scores(feat, nz, logw):
     z = [(f - m) / s for f, m, s in zip(feat, MU, SD)]
-    lg = LOGB + sum(w * x for w, x in zip(LOGW, z))
+    lg = LOGB + sum(w * x for w, x in zip(logw, z))
     pl = 1.0 / (1.0 + math.exp(-lg)) if lg > -700 else 0.0
-    pr = RIDGEW[-1] + sum(w * x for w, x in zip(RIDGEW[:-1], z))
+    # Ridge only: shrink the growth-slope feature by nz/(nz+1), the
+    # share of the window actually observed. A slope fitted on 3-4
+    # launch days is mostly launch-ramp noise, and the raw feature
+    # lets those games outrank sustained growers whose breakouts land
+    # just over 100k. Measured on the 12 practice snapshots: the
+    # shrinkage lifts marginal breakouts into the list in quiet and
+    # normal weeks (+0.28 total DCG, no week worse).
+    fr = list(feat)
+    fr[3] = feat[3] * nz / float(nz + 1)
+    zr = [(f - m) / s for f, m, s in zip(fr, MU, SD)]
+    pr = RIDGEW[-1] + sum(w * x for w, x in zip(RIDGEW[:-1], zr))
     return pl, pr
 
 
@@ -109,11 +141,14 @@ def week_kind(games):
 
 
 def rank(games):
+    kind = week_kind(games)
+    logw = LOGW_QUIET if kind == "quiet" else LOGW
     scored = []
     for g in games:
         if g["visits"] >= 25000:
             continue
-        pl, pr = scores(features(g))
+        nz = sum(1 for x in g["daily_visits"] if x)
+        pl, pr = scores(features(g), nz, logw)
         scored.append((g["id"], pl, pr))
     if not scored:
         return []
@@ -122,8 +157,14 @@ def rank(games):
     rank_l = {t[0]: i for i, t in enumerate(by_log)}
     rank_r = {t[0]: i for i, t in enumerate(by_ridge)}
     scored.sort(key=lambda t: (rank_l[t[0]] + rank_r[t[0]], -t[1], t[0]))
-    kind = week_kind(games)
-    return [t[0] for t in scored[:KMAP[kind]]]
+    k = KMAP[kind]
+    if kind in ("quiet", "normal"):
+        keys = [rank_l[t[0]] + rank_r[t[0]] for t in scored]
+        for cut in range(2, min(k, len(keys))):
+            if keys[cut] - keys[cut - 1] >= GAP_CUT:
+                k = cut
+                break
+    return [t[0] for t in scored[:k]]
 
 
 def main():
